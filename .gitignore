@@ -1,0 +1,56 @@
+# Node.js
+node_modules/
+build/
+dist/
+coverage/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# AI datasets and trained models
+dataset/
+*.keras
+*.h5
+*.pkl
+*.npy
+
+# Database files
+*.db
+*.sqlite
+*.sqlite3
+/database/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Archives and logs
+*.zip
+*.log
+terminal.txt
+
+# IDE and system files
+.vscode/
+*.code-workspace
+.DS_Store
+Thumbs.db
+
+
+# AI testing sample images
+/ai/model/*.jpg
+/ai/model/*.jpeg
+/ai/model/*.png
+
+# Training progress
+/ai/last_epoch.txt
+
+# Duplicate evaluation files
+/Figure_*.png
+/confusion_matrix.png
+/classification_report.txt
+/precision_recall_f1_table.png
+/outputs/

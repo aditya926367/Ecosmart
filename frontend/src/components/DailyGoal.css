@@ -1,0 +1,93 @@
+.goal-page {
+  min-height: 100vh;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  background: linear-gradient(
+    135deg,
+    #43a047,
+    #66bb6a,
+    #81c784
+  );
+  padding: 20px;
+}
+
+.goal-card {
+  width: 420px;
+  background: white;
+  padding: 35px;
+  border-radius: 25px;
+  text-align: center;
+  box-shadow: 0 15px 35px rgba(0,0,0,0.15);
+  transition: 0.3s;
+}
+
+.goal-card:hover {
+  transform: translateY(-5px);
+}
+
+.goal-icon {
+  font-size: 60px;
+  margin-bottom: 10px;
+}
+
+.goal-title {
+  color: #2e7d32;
+  margin-bottom: 15px;
+}
+
+.goal-points {
+  font-size: 22px;
+  font-weight: bold;
+  color: #333;
+  margin-bottom: 20px;
+}
+
+.progress-bar {
+  width: 100%;
+  height: 24px;
+  background: #eee;
+  border-radius: 50px;
+  overflow: hidden;
+  margin-bottom: 15px;
+}
+
+.progress-fill {
+  height: 100%;
+  background: linear-gradient(
+    90deg,
+    #43a047,
+    #81c784
+  );
+  transition: width 0.5s ease;
+}
+
+.progress-fill.completed {
+  background: linear-gradient(
+    90deg,
+    gold,
+    orange
+  );
+}
+
+.goal-percent {
+  color: #666;
+  font-size: 15px;
+  margin-bottom: 15px;
+}
+
+.goal-message {
+  font-size: 18px;
+  font-weight: bold;
+  color: #2e7d32;
+}
+
+@media (max-width: 768px) {
+  .goal-card {
+    width: 100%;
+  }
+
+  .goal-title {
+    font-size: 1.5rem;
+  }
+}
