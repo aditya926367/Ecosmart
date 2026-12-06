@@ -2,17 +2,25 @@
 # IMPORTS
 # =========================
 
-from fastapi import FastAPI, UploadFile, File, Form
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 import numpy as np
 from tensorflow.keras.models import load_model
 from tensorflow.keras.applications.efficientnet import preprocess_input
 from PIL import Image
 import io
-from pymongo import MongoClient
+from pymongo import MongoClient, ReturnDocument
+
+from reward_engine import (
+    POINTS_PER_SCAN,
+    BADGE_THRESHOLDS,
+    calculate_points,
+    calculate_daily_progress,
+    get_eligible_badges
+)
 from datetime import datetime
 import traceback
-from math import radians, cos, sin, sqrt, atan2
+from math import radians, cos, sin, sqrt, atan2, isfinite
 
 # =========================
 # APP SETUP
@@ -63,12 +71,15 @@ CLASS_NAMES = [
 def register(user: dict):
     try:
         users_collection.insert_one({
-            "name": user["name"],
-            "email": user["email"],
-            "password": user["password"],
-            "role": user.get("role", "user"),
-            "points": 0
-        })
+    "name": user["name"],
+    "email": user["email"],
+    "password": user["password"],
+    "role": user.get("role", "user"),
+    "points": 0,
+    "badges": [],
+    "dailyPoints": 0,
+    "lastActiveDate": None
+})
         return {"message": "Registered successfully"}
     except:
         return {"message": "User already exists"}
@@ -96,50 +107,250 @@ def login(user: dict):
 # HELPER
 # =========================
 
-def add_points(username):
-    users_collection.update_one(
-        {"name": username},
-        {"$inc": {"points": 10}},
-        upsert=True
+
+def add_points(username, waste_type=None):
+    earned_points = calculate_points(waste_type)
+
+    # Find the registered recycler.
+    # Do not create incomplete or duplicate users.
+    matches = list(
+        users_collection.find(
+            {
+                "name": username,
+                "role": "user",
+                "email": {"$type": "string"}
+            },
+            {"_id": 1}
+        ).limit(2)
     )
 
+    if not matches:
+        raise ValueError("Registered recycler not found")
+
+    if len(matches) > 1:
+        raise ValueError(
+            "Multiple users have the same name. "
+            "Unable to identify the correct account."
+        )
+
+    user_id = matches[0]["_id"]
+
+    # Build badge conditions using centralized thresholds.
+    badge_conditions = [
+        {
+            "$cond": [
+                {"$gte": ["$points", badge["points"]]},
+                [badge["key"]],
+                []
+            ]
+        }
+        for badge in BADGE_THRESHOLDS
+    ]
+
+    # Atomically update points and badges in one document.
+    updated_user = users_collection.find_one_and_update(
+        {"_id": user_id},
+        [
+            {
+                "$set": {
+                    "points": {
+                        "$add": [
+                            {"$ifNull": ["$points", 0]},
+                            earned_points
+                        ]
+                    }
+                }
+            },
+            {
+                "$set": {
+                    "badges": {
+                        "$setUnion": [
+                            {
+                                "$cond": [
+                                    {"$isArray": "$badges"},
+                                    "$badges",
+                                    []
+                                ]
+                            },
+                            *badge_conditions
+                        ]
+                    }
+                }
+            }
+        ],
+        projection={
+            "_id": 0,
+            "points": 1,
+            "badges": 1
+        },
+        return_document=ReturnDocument.AFTER
+    )
+
+    if updated_user is None:
+        raise ValueError("Unable to update user rewards")
+
+    return {
+        "earnedPoints": earned_points,
+        "totalPoints": updated_user.get("points", 0),
+        "badges": updated_user.get("badges", [])
+    }
+
+
+def sync_existing_badges():
+    updated_count = 0
+
+    for user in users_collection.find(
+        {
+            "role": "user",
+            "email": {"$type": "string"}
+        },
+        {
+            "points": 1,
+            "badges": 1
+        }
+    ):
+        points = user.get("points", 0) or 0
+
+        existing_badges = user.get("badges", [])
+
+        if not isinstance(existing_badges, list):
+            print(
+                "Skipping user with invalid badge data:",
+                user["_id"]
+            )
+            continue
+
+        eligible_badges = get_eligible_badges(points)
+
+        missing_badges = [
+            badge
+            for badge in eligible_badges
+            if badge not in existing_badges
+        ]
+
+        if missing_badges:
+            result = users_collection.update_one(
+                {"_id": user["_id"]},
+                {
+                    "$addToSet": {
+                        "badges": {
+                            "$each": missing_badges
+                        }
+                    }
+                }
+            )
+
+            updated_count += result.modified_count
+
+    return updated_count
+
+
+
 # =========================
-# PREDICT
+# PREDICT WITH MANDATORY GPS
 # =========================
 
 @app.post("/predict")
-async def predict(file: UploadFile = File(...), username: str = Form(...)):
+async def predict(
+    file: UploadFile = File(...),
+    username: str = Form(...),
+    lat: float = Form(..., ge=-90, le=90),
+    lng: float = Form(..., ge=-180, le=180),
+    accuracy: float = Form(..., ge=0),
+    address: str = Form("", max_length=1000)
+):
+
+    # Validate coordinates before AI processing
+    if not isfinite(lat) or not isfinite(lng):
+        raise HTTPException(
+            status_code=422,
+            detail="Valid GPS coordinates are required."
+        )
+
+    if not isfinite(accuracy):
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid GPS accuracy."
+        )
+
+    if not username.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Username is required."
+        )
+
     try:
-        img = Image.open(io.BytesIO(await file.read())).convert("RGB")
+        # Read uploaded image
+        img = Image.open(
+            io.BytesIO(await file.read())
+        ).convert("RGB")
+
         img = img.resize((224, 224))
 
-        img_array = np.expand_dims(np.array(img), axis=0)
+        img_array = np.expand_dims(
+            np.array(img),
+            axis=0
+        )
+
         img_array = preprocess_input(img_array)
 
+        # AI prediction
         preds = model.predict(img_array)
 
         idx = int(np.argmax(preds))
         confidence = float(np.max(preds))
 
-        add_points(username)
+        waste_type = CLASS_NAMES[idx]
 
+        # Update points and badges
+        reward = add_points(username, waste_type)
+
+        # Save prediction with actual location
         predictions_collection.insert_one({
             "username": username,
-            "waste_type": CLASS_NAMES[idx],
+            "waste_type": waste_type,
             "confidence": confidence,
-            "lat": 25.6,
-            "lng": 85.1,
-            "date": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            "points": reward["earnedPoints"],
+
+            "lat": lat,
+            "lng": lng,
+            "location_accuracy": accuracy,
+            "location_source": "browser_geolocation",
+
+            "date": datetime.now().strftime(
+                "%Y-%m-%d %H:%M:%S"
+            )
         })
 
         return {
-            "waste_type": CLASS_NAMES[idx],
-            "confidence": confidence
+            "waste_type": waste_type,
+            "confidence": confidence,
+
+            "earnedPoints": reward["earnedPoints"],
+            "totalPoints": reward["totalPoints"],
+            "badges": reward["badges"],
+
+            "location": {
+                "lat": lat,
+                "lng": lng,
+                "accuracy": accuracy
+            }
         }
 
-    except Exception as e:
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail=str(e)
+        )
+
+    except Exception:
         print(traceback.format_exc())
-        return {"error": str(e)}
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to complete waste scanning."
+        )
+
 
 # =========================
 # LEADERBOARD
@@ -245,24 +456,18 @@ def user_hotspots(username: str):
 # DAILY GOAL
 # =========================
 
+
 @app.get("/daily/{username}")
 def daily(username: str):
     today = datetime.now().strftime("%Y-%m-%d")
 
     count = predictions_collection.count_documents({
         "username": username,
-        "date": {"$regex": today}
+        "date": {"$regex": f"^{today}"}
     })
 
-    points = count * 10
-    goal = 200
-    percent = min(int((points / goal) * 100), 100)
+    return calculate_daily_progress(count)
 
-    return {
-        "dailyPoints": points,
-        "dailyGoal": goal,
-        "percent": percent
-    }
 
 # =========================
 # HISTORY
@@ -278,7 +483,10 @@ def history(username: str):
         "history": [
             {
                 "waste_type": d["waste_type"],
-                "points": 10,
+                "points": d.get(
+                    "points",
+                    POINTS_PER_SCAN
+                ),
                 "confidence": d["confidence"],
                 "date": d["date"]
             }
